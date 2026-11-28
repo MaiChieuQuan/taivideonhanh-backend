@@ -184,14 +184,24 @@ def _get_ytdlp_proxy() -> Optional[str]:
     return proxy or None
 
 
+def _check_pot_server() -> bool:
+    try:
+        import urllib.request
+        with urllib.request.urlopen("http://127.0.0.1:4416/ping", timeout=0.5) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
 @app.get("/api/health")
 def get_health_endpoint():
     return {
         "status": "ok",
-        "version": "2.0.1",
+        "version": "2.1.0",
         "timestamp": int(time.time()),
         "cookies_configured": bool(_get_ytdlp_cookies_file()),
         "proxy_configured": bool(_get_ytdlp_proxy()),
+        "pot_server_alive": _check_pot_server(),
     }
 
 
@@ -377,6 +387,7 @@ class DownloadUrlRequest(BaseModel):
     audio_format: Optional[str] = "mp3_320"  # 'mp3_320', 'mp3_192', 'mp3_128', 'wav', 'm4a', 'flac'
     video_format: Optional[str] = "mp4_1080"  # 'mp4_1080', 'mp4_916', 'mp4_720', 'mp4_480', 'mp4_wave'
     task_id: Optional[str] = None
+    youtube_cookies: Optional[str] = None
 
 download_progress_map = {}
 
@@ -1234,12 +1245,19 @@ async def download_url(req: DownloadUrlRequest):
         if video_format == "mp4_720": max_h = 720
         elif video_format == "mp4_480": max_h = 480
 
+        req_cookies_path: Optional[Path] = None
+        if req.youtube_cookies and req.youtube_cookies.strip():
+            req_cookies_path = OUTPUT_DIR / f"_cookies_{work_id}.txt"
+            req_cookies_path.write_text(req.youtube_cookies.strip(), encoding="utf-8")
+
         def get_ydl_opts(as_audio=True, yt_clients=None):
-            cookies_file = _get_ytdlp_cookies_file()
+            cookies_file = str(req_cookies_path) if req_cookies_path else _get_ytdlp_cookies_file()
             proxy_url = _get_ytdlp_proxy()
             ext_args = {}
             if yt_clients:
                 ext_args['youtube'] = {'player_client': yt_clients}
+            if _check_pot_server():
+                ext_args['youtubepot-bgutilhttp'] = {'base_url': ['http://127.0.0.1:4416']}
 
             if as_audio:
                 opts = {
@@ -1284,36 +1302,50 @@ async def download_url(req: DownloadUrlRequest):
                 opts['proxy'] = proxy_url
             return opts
 
+        def _is_bot_block(msg_lower: str) -> bool:
+            return any(
+                k in msg_lower
+                for k in ("not a bot", "sign in to confirm", "confirm you\u2019re", "confirm you're")
+            )
+
         title = f"download_{work_id}"
         download_success = False
         is_youtube = any(d in url.lower() for d in ("youtube.com", "youtu.be"))
-        client_profiles = [["tv_embedded", "web"], ["ios", "android", "web"]] if is_youtube else [None]
+        client_profiles = [["mweb", "tv_embedded", "web"], ["ios", "android"]] if is_youtube else [None]
 
         # Thử tải lần 1 (có multi-client fallback cho YouTube, fail-fast nếu gặp bot-check)
         active_ydl_opts = get_ydl_opts(as_audio=should_download_audio_first, yt_clients=client_profiles[0])
         last_err = None
-        for clients in client_profiles:
-            active_ydl_opts = get_ydl_opts(as_audio=should_download_audio_first, yt_clients=clients)
-            try:
-                with yt_dlp.YoutubeDL(active_ydl_opts) as ydl:
-                    info = ydl.extract_info(url, download=True)
-                    title = info.get('title', title)
-                    download_success = True
-                    break
-            except Exception as e:
-                last_err = e
-                err_lower = str(e).lower()
-                print(f"[Download Primary Failed] clients={clients} URL={url}, err={e}")
-                if "sign in to confirm" in err_lower or "not a bot" in err_lower:
-                    break
+        try:
+            for clients in client_profiles:
+                active_ydl_opts = get_ydl_opts(as_audio=should_download_audio_first, yt_clients=clients)
+                try:
+                    with yt_dlp.YoutubeDL(active_ydl_opts) as ydl:
+                        info = ydl.extract_info(url, download=True)
+                        title = info.get('title', title)
+                        download_success = True
+                        break
+                except Exception as e:
+                    last_err = e
+                    err_lower = str(e).lower()
+                    print(f"[Download Primary Failed] clients={clients} URL={url}, err={e}")
+                    if _is_bot_block(err_lower):
+                        break
+
+            if not download_success:
+                err_msg = str(last_err).lower() if last_err else "unknown error"
+                if _is_bot_block(err_msg):
+                    raise RuntimeError(
+                        "YouTube đang chặn IP máy chủ (Sign in to confirm you're not a bot). "
+                        "Vui lòng cấu hình /etc/secrets/cookies.txt hoặc YTDLP_PROXY trên Render."
+                    )
+                if is_youtube:
+                    raise RuntimeError(f"Không thể tải video YouTube: {str(last_err)[:240]}")
+        finally:
+            if req_cookies_path and req_cookies_path.exists():
+                req_cookies_path.unlink(missing_ok=True)
 
         if not download_success:
-            err_msg = str(last_err).lower() if last_err else "unknown error"
-            if "sign in to confirm" in err_msg or "not a bot" in err_msg:
-                raise RuntimeError(
-                    "YouTube đang chặn IP máy chủ (Sign in to confirm you're not a bot). "
-                    "Vui lòng cấu hình /etc/secrets/cookies.txt hoặc YTDLP_PROXY trên Render."
-                )
             
             # Nếu yêu cầu video nhưng nguồn là trang âm thanh (như SoundCloud)
             if "no video formats" in err_msg and not should_download_audio_first:
