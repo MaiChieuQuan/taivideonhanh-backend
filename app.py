@@ -188,7 +188,7 @@ def _get_ytdlp_proxy() -> Optional[str]:
 def get_health_endpoint():
     return {
         "status": "ok",
-        "version": "2.0.0",
+        "version": "2.0.1",
         "timestamp": int(time.time()),
         "cookies_configured": bool(_get_ytdlp_cookies_file()),
         "proxy_configured": bool(_get_ytdlp_proxy()),
@@ -1237,7 +1237,7 @@ async def download_url(req: DownloadUrlRequest):
         def get_ydl_opts(as_audio=True, yt_clients=None):
             cookies_file = _get_ytdlp_cookies_file()
             proxy_url = _get_ytdlp_proxy()
-            ext_args = {'soundcloud': {'formats': ['http', 'hls']}}
+            ext_args = {}
             if yt_clients:
                 ext_args['youtube'] = {'player_client': yt_clients}
 
@@ -1254,12 +1254,11 @@ async def download_url(req: DownloadUrlRequest):
                     'quiet': True,
                     'no_warnings': True,
                     'noplaylist': True,
-                    'socket_timeout': 30,
-                    'retries': 5,
-                    'fragment_retries': 5,
+                    'socket_timeout': 15,
+                    'retries': 2,
+                    'fragment_retries': 3,
                     'concurrent_fragment_downloads': 16,
                     'progress_hooks': [ytdlp_progress_hook],
-                    'extractor_args': ext_args,
                 }
             else:
                 opts = {
@@ -1271,13 +1270,14 @@ async def download_url(req: DownloadUrlRequest):
                     'quiet': True,
                     'no_warnings': True,
                     'noplaylist': True,
-                    'socket_timeout': 30,
-                    'retries': 5,
-                    'fragment_retries': 5,
+                    'socket_timeout': 15,
+                    'retries': 2,
+                    'fragment_retries': 3,
                     'concurrent_fragment_downloads': 16,
                     'progress_hooks': [ytdlp_progress_hook],
-                    'extractor_args': ext_args,
                 }
+            if ext_args:
+                opts['extractor_args'] = ext_args
             if cookies_file:
                 opts['cookiefile'] = cookies_file
             if proxy_url:
@@ -1287,9 +1287,9 @@ async def download_url(req: DownloadUrlRequest):
         title = f"download_{work_id}"
         download_success = False
         is_youtube = any(d in url.lower() for d in ("youtube.com", "youtu.be"))
-        client_profiles = [["ios", "android", "web"], ["tv_embedded", "web"], None] if is_youtube else [None]
+        client_profiles = [["tv_embedded", "web"], ["ios", "android", "web"]] if is_youtube else [None]
 
-        # Thử tải lần 1 (có multi-client fallback cho YouTube)
+        # Thử tải lần 1 (có multi-client fallback cho YouTube, fail-fast nếu gặp bot-check)
         active_ydl_opts = get_ydl_opts(as_audio=should_download_audio_first, yt_clients=client_profiles[0])
         last_err = None
         for clients in client_profiles:
@@ -1302,10 +1302,18 @@ async def download_url(req: DownloadUrlRequest):
                     break
             except Exception as e:
                 last_err = e
+                err_lower = str(e).lower()
                 print(f"[Download Primary Failed] clients={clients} URL={url}, err={e}")
+                if "sign in to confirm" in err_lower or "not a bot" in err_lower:
+                    break
 
         if not download_success:
             err_msg = str(last_err).lower() if last_err else "unknown error"
+            if "sign in to confirm" in err_msg or "not a bot" in err_msg:
+                raise RuntimeError(
+                    "YouTube đang chặn IP máy chủ (Sign in to confirm you're not a bot). "
+                    "Vui lòng cấu hình /etc/secrets/cookies.txt hoặc YTDLP_PROXY trên Render."
+                )
             
             # Nếu yêu cầu video nhưng nguồn là trang âm thanh (như SoundCloud)
             if "no video formats" in err_msg and not should_download_audio_first:
