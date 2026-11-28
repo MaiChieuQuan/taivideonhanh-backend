@@ -2,6 +2,7 @@ import json
 import asyncio
 import os
 import sys
+import time
 
 try:
     if hasattr(sys.stdout, 'reconfigure'):
@@ -163,6 +164,36 @@ def increment_stat(stat_type: str) -> dict:
 
 class StatIncrementRequest(BaseModel):
     type: str
+
+def _get_ytdlp_cookies_file() -> Optional[str]:
+    for env_key in ("YTDLP_COOKIES_FILE", "COOKIES_FILE"):
+        p = os.environ.get(env_key, "").strip()
+        if p and Path(p).is_file():
+            return p
+    render_secret = Path("/etc/secrets/cookies.txt")
+    if render_secret.is_file():
+        return str(render_secret)
+    local_cookies = Path(__file__).resolve().parent / "cookies.txt"
+    if local_cookies.is_file():
+        return str(local_cookies)
+    return None
+
+
+def _get_ytdlp_proxy() -> Optional[str]:
+    proxy = os.environ.get("YTDLP_PROXY", "").strip()
+    return proxy or None
+
+
+@app.get("/api/health")
+def get_health_endpoint():
+    return {
+        "status": "ok",
+        "version": "2.0.0",
+        "timestamp": int(time.time()),
+        "cookies_configured": bool(_get_ytdlp_cookies_file()),
+        "proxy_configured": bool(_get_ytdlp_proxy()),
+    }
+
 
 @app.get("/api/stats")
 def get_stats_endpoint():
@@ -1203,11 +1234,17 @@ async def download_url(req: DownloadUrlRequest):
         if video_format == "mp4_720": max_h = 720
         elif video_format == "mp4_480": max_h = 480
 
-        def get_ydl_opts(as_audio=True):
+        def get_ydl_opts(as_audio=True, yt_clients=None):
+            cookies_file = _get_ytdlp_cookies_file()
+            proxy_url = _get_ytdlp_proxy()
+            ext_args = {'soundcloud': {'formats': ['http', 'hls']}}
+            if yt_clients:
+                ext_args['youtube'] = {'player_client': yt_clients}
+
             if as_audio:
-                return {
+                opts = {
                     'ffmpeg_location': ffmpeg_bin,
-                    'format': '18/bestaudio[format_id!*=drm][format_id!*=encrypted]/bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best',
+                    'format': 'bestaudio[format_id!*=drm][format_id!*=encrypted]/bestaudio[ext=m4a]/bestaudio[ext=mp3]/18/bestaudio/best',
                     'outtmpl': out_tmpl,
                     'postprocessors': [{
                         'key': 'FFmpegExtractAudio',
@@ -1222,18 +1259,15 @@ async def download_url(req: DownloadUrlRequest):
                     'fragment_retries': 5,
                     'concurrent_fragment_downloads': 16,
                     'progress_hooks': [ytdlp_progress_hook],
-                    'extractor_args': {
-                        'youtube': {'player_client': ['android']},
-                        'soundcloud': {'formats': ['http', 'hls']}
-                    },
-
+                    'extractor_args': ext_args,
                 }
             else:
-                return {
+                opts = {
                     'ffmpeg_location': ffmpeg_bin,
-                    'format': f'18/bestvideo[height<={max_h}][format_id!*=drm][ext=mp4]+bestaudio[ext=m4a]/best[height<={max_h}][ext=mp4]/best',
+                    'format': f'bestvideo[height<={max_h}][format_id!*=drm][ext=mp4]+bestaudio[ext=m4a]/best[height<={max_h}][ext=mp4]/18/best',
                     'outtmpl': out_tmpl,
                     'merge_output_format': 'mp4',
+                    'postprocessor_args': {'ffmpeg': ['-c:v', 'copy']},
                     'quiet': True,
                     'no_warnings': True,
                     'noplaylist': True,
@@ -1242,25 +1276,36 @@ async def download_url(req: DownloadUrlRequest):
                     'fragment_retries': 5,
                     'concurrent_fragment_downloads': 16,
                     'progress_hooks': [ytdlp_progress_hook],
-                    'extractor_args': {
-                        'youtube': {'player_client': ['android']}
-                    },
-
+                    'extractor_args': ext_args,
                 }
+            if cookies_file:
+                opts['cookiefile'] = cookies_file
+            if proxy_url:
+                opts['proxy'] = proxy_url
+            return opts
 
         title = f"download_{work_id}"
         download_success = False
+        is_youtube = any(d in url.lower() for d in ("youtube.com", "youtu.be"))
+        client_profiles = [["ios", "android", "web"], ["tv_embedded", "web"], None] if is_youtube else [None]
 
-        # Thử tải lần 1
-        active_ydl_opts = get_ydl_opts(as_audio=should_download_audio_first)
-        try:
-            with yt_dlp.YoutubeDL(active_ydl_opts) as ydl:
-                info = ydl.extract_info(url, download=True)
-                title = info.get('title', title)
-                download_success = True
-        except Exception as e:
-            err_msg = str(e).lower()
-            print(f"[Download Primary Failed] URL={url}, err={err_msg}")
+        # Thử tải lần 1 (có multi-client fallback cho YouTube)
+        active_ydl_opts = get_ydl_opts(as_audio=should_download_audio_first, yt_clients=client_profiles[0])
+        last_err = None
+        for clients in client_profiles:
+            active_ydl_opts = get_ydl_opts(as_audio=should_download_audio_first, yt_clients=clients)
+            try:
+                with yt_dlp.YoutubeDL(active_ydl_opts) as ydl:
+                    info = ydl.extract_info(url, download=True)
+                    title = info.get('title', title)
+                    download_success = True
+                    break
+            except Exception as e:
+                last_err = e
+                print(f"[Download Primary Failed] clients={clients} URL={url}, err={e}")
+
+        if not download_success:
+            err_msg = str(last_err).lower() if last_err else "unknown error"
             
             # Nếu yêu cầu video nhưng nguồn là trang âm thanh (như SoundCloud)
             if "no video formats" in err_msg and not should_download_audio_first:
