@@ -197,11 +197,12 @@ def _check_pot_server() -> bool:
 def get_health_endpoint():
     return {
         "status": "ok",
-        "version": "2.1.1",
+        "version": "2.1.2",
         "timestamp": int(time.time()),
         "cookies_configured": bool(_get_ytdlp_cookies_file()),
         "proxy_configured": bool(_get_ytdlp_proxy()),
         "pot_server_alive": _check_pot_server(),
+        "deno_available": bool(shutil.which("deno")),
     }
 
 
@@ -1359,29 +1360,32 @@ async def download_url(req: DownloadUrlRequest):
                     err_msg = str(audio_err).lower()
 
             if not download_success:
-                # Kích hoạt Smart Fallback giải mã luồng dự phòng (DRM / 403 / No Video)
+                # Chỉ dùng Smart Fallback (ytsearch1) khi nguồn bị khóa DRM/encrypted thực sự
+                is_drm_err = any(k in err_msg for k in ("drm", "encrypted", "widevine", "fairplay"))
                 song_search_title = ""
-                try:
-                    with yt_dlp.YoutubeDL({'quiet': True, 'extract_flat': True, 'socket_timeout': 30}) as meta_ydl:
-                        meta = meta_ydl.extract_info(url, download=False)
-                        if meta:
-                            t = meta.get('title', '')
-                            u = meta.get('uploader', '') or meta.get('artist', '')
-                            song_search_title = f"{t} {u}".strip()
-                except Exception:
-                    pass
+                if is_drm_err:
+                    try:
+                        with yt_dlp.YoutubeDL({'quiet': True, 'extract_flat': True, 'socket_timeout': 15}) as meta_ydl:
+                            meta = meta_ydl.extract_info(url, download=False)
+                            if meta:
+                                t = meta.get('title', '')
+                                u = meta.get('uploader', '') or meta.get('artist', '')
+                                song_search_title = f"{t} {u}".strip()
+                    except Exception:
+                        pass
 
-                if not song_search_title:
-                    import urllib.parse
-                    clean_path = urllib.parse.unquote(url.split("?")[0].rstrip("/")).replace(".html", "").replace(".htm", "")
-                    parts = [p.replace("-", " ").replace("_", " ") for p in clean_path.split("/") if p and not p.startswith("http")]
-                    song_search_title = " ".join(parts[-3:] if len(parts) >= 3 else parts).strip()
+                    if not song_search_title:
+                        import urllib.parse
+                        clean_path = urllib.parse.unquote(url.split("?")[0].rstrip("/")).replace(".html", "").replace(".htm", "")
+                        parts = [p.replace("-", " ").replace("_", " ") for p in clean_path.split("/") if p and not p.startswith("http")]
+                        song_search_title = " ".join(parts[-3:] if len(parts) >= 3 else parts).strip()
 
-                if song_search_title:
+                if is_drm_err and song_search_title:
                     print(f"[Smart Fallback] Querying: {song_search_title}")
                     query = f"ytsearch1:{song_search_title} audio" if media_type == "mp3" else f"ytsearch1:{song_search_title}"
                     try:
-                        with yt_dlp.YoutubeDL(active_ydl_opts) as fallback_ydl:
+                        fallback_opts = get_ydl_opts(as_audio=should_download_audio_first, yt_clients=None)
+                        with yt_dlp.YoutubeDL(fallback_opts) as fallback_ydl:
                             fallback_info = fallback_ydl.extract_info(query, download=True)
                             if 'entries' in fallback_info and fallback_info['entries']:
                                 fallback_info = fallback_info['entries'][0]
@@ -1390,7 +1394,7 @@ async def download_url(req: DownloadUrlRequest):
                     except Exception as fb_err:
                         raise RuntimeError(f"Tệp bị khóa bản quyền DRM và không tìm thấy nguồn thay thế: {fb_err}")
                 else:
-                    raise RuntimeError(f"Lỗi tải từ link: {err_msg}")
+                    raise RuntimeError(f"Không thể tải từ link này: {str(last_err)[:240] if last_err else err_msg}")
 
         matched = list(OUTPUT_DIR.glob(f"dl_{work_id}_*.*"))
         if not matched:
