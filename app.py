@@ -197,7 +197,7 @@ def _check_pot_server() -> bool:
 def get_health_endpoint():
     return {
         "status": "ok",
-        "version": "2.1.0",
+        "version": "2.1.1",
         "timestamp": int(time.time()),
         "cookies_configured": bool(_get_ytdlp_cookies_file()),
         "proxy_configured": bool(_get_ytdlp_proxy()),
@@ -1311,7 +1311,7 @@ async def download_url(req: DownloadUrlRequest):
         title = f"download_{work_id}"
         download_success = False
         is_youtube = any(d in url.lower() for d in ("youtube.com", "youtu.be"))
-        client_profiles = [["mweb", "tv_embedded", "web"], ["ios", "android"]] if is_youtube else [None]
+        client_profiles = [None, ["mweb", "web"], ["android_vr", "web"]] if is_youtube else [None]
 
         # Thử tải lần 1 (có multi-client fallback cho YouTube, fail-fast nếu gặp bot-check)
         active_ydl_opts = get_ydl_opts(as_audio=should_download_audio_first, yt_clients=client_profiles[0])
